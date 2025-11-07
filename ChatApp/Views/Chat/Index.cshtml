@@ -1,0 +1,195 @@
+﻿@using ChatApp.Models
+@using Microsoft.AspNetCore.Identity
+@inject UserManager<ApplicationUser> UserManager
+
+@{
+    ViewData["Title"] = "Secure Chat";
+    var username = User.Identity?.Name ?? "user";
+}
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" />
+
+<div class="container py-4">
+    <h3>Secure Chat</h3>
+    <div id="status" class="mb-2 text-muted small">Generating keys…</div>
+
+    <div id="chat" class="border rounded p-3 mb-3" style="height: 350px; overflow:auto;"></div>
+
+    <div class="input-group">
+        <input id="msgInput" class="form-control" placeholder="Type a message…" />
+        <button id="sendBtn" class="btn btn-primary" disabled>Send</button>
+    </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/microsoft-signalr/8.0.0/signalr.min.js"></script>
+<script>
+    // ----------- Helpers -----------
+    const username = "@username";
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    // RSA-OAEP for wrapping HMAC keys per recipient
+    let rsaKeyPair;
+    let publicKeyJwk;
+    let recipients = {};
+
+    async function genRsa() {
+        rsaKeyPair = await crypto.subtle.generateKey(
+            { name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+            true, ["encrypt", "decrypt"]
+        );
+        publicKeyJwk = await crypto.subtle.exportKey("jwk", rsaKeyPair.publicKey);
+    }
+
+    async function importRsaPublic(jwk) {
+        return await crypto.subtle.importKey("jwk", jwk, { name: "RSA-OAEP", hash: "SHA-256" }, true, ["encrypt"]);
+    }
+
+    async function rsaEncryptForRecipient(jwk, bytes) {
+        const pub = await importRsaPublic(jwk);
+        return new Uint8Array(await crypto.subtle.encrypt({ name: "RSA-OAEP" }, pub, bytes));
+    }
+
+    async function rsaDecrypt(bytes) {
+        return new Uint8Array(await crypto.subtle.decrypt({ name: "RSA-OAEP" }, rsaKeyPair.privateKey, bytes));
+    }
+
+    // HMAC
+    async function hmacKeyFromBytes(bytes) {
+        return await crypto.subtle.importKey("raw", bytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+    }
+
+    async function computeHmac(keyBytes, dataStr) {
+        const key = await hmacKeyFromBytes(keyBytes);
+        const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(dataStr));
+        return new Uint8Array(sig);
+    }
+
+    function b64(bytes) { return btoa(String.fromCharCode(...bytes)); }
+    function fromB64(s) { return new Uint8Array(atob(s).split("").map(c => c.charCodeAt(0))); }
+
+    // ----------- SignalR connection -----------
+    const connection = new signalR.HubConnectionBuilder()
+        .withUrl("/chathub")
+        .withAutomaticReconnect()
+        .build();
+
+    connection.on("UsersSnapshot", list => {
+        recipients = {};
+        for (const u of list) recipients[u.connectionId] = u;
+        document.getElementById("status").textContent = `Online: ${list.length}`;
+    });
+
+    connection.on("UserJoined", u => {
+        recipients[u.connectionId] = u;
+        document.getElementById("status").textContent = `Online: ${Object.keys(recipients).length}`;
+    });
+
+    connection.on("UserLeft", id => {
+        delete recipients[id];
+        document.getElementById("status").textContent = `Online: ${Object.keys(recipients).length}`;
+    });
+
+    connection.on("ReceiveMessage", async payload => {
+        const line = document.createElement("div");
+        const meta = `${payload.sender} @@ ${new Date(payload.ts).toLocaleTimeString()}`;
+
+        let verified = false;
+        let isOwnMessage = false;
+
+        if (payload.sender === username) {
+            // Це наше власне повідомлення - вважаємо його валідним
+            isOwnMessage = true;
+            verified = true;
+        } else {
+            // Це повідомлення від іншого користувача - перевіряємо HMAC
+            try {
+                const myId = connection.connectionId;
+                if (payload.wrappedKeys && payload.wrappedKeys[myId]) {
+                    const wrapped = fromB64(payload.wrappedKeys[myId]);
+                    const keyBytes = await rsaDecrypt(wrapped);
+                    const data = `${payload.sender}|${payload.ts}|${payload.text}`;
+                    const sig = fromB64(payload.sigB64);
+                    const key = await hmacKeyFromBytes(keyBytes);
+                    verified = await crypto.subtle.verify("HMAC", key, sig, encoder.encode(data));
+                }
+            } catch (e) {
+                console.error("Verification error:", e);
+                verified = false;
+            }
+        }
+
+        // ВИПРАВЛЕНА ЛОГІКА:
+        // ✅ - якщо це наше повідомлення АБО якщо чуже повідомлення успішно верифіковане
+        // ❌ - якщо це чуже повідомлення і воно НЕ верифіковане
+        const mark = (isOwnMessage || verified) ? "✅" : "❌";
+        const color = (isOwnMessage || verified) ? "text-success" : "text-danger";
+        
+        line.innerHTML = `<div class="mb-1">
+                            <strong>${meta}</strong> 
+                            <span class="${color}">${mark}</span>
+                          </div>
+                          <div class="mb-3">${payload.text}</div>`;
+        document.getElementById("chat").appendChild(line);
+        document.getElementById("chat").scrollTop = 1e9;
+    });
+
+    async function start() {
+        try {
+            console.log("1. Generating RSA keys...");
+            await genRsa();
+            
+            console.log("2. Starting SignalR connection...");
+            await connection.start();
+            console.log("✅ SignalR connected! ConnectionId:", connection.connectionId);
+            
+            console.log("3. Announcing user...");
+            await connection.invoke("Announce", username, publicKeyJwk);
+            console.log("✅ User announced");
+            
+            document.getElementById("sendBtn").disabled = false;
+            document.getElementById("status").textContent = "Connected";
+        } catch (err) {
+            console.error("❌ Error during start:", err);
+            document.getElementById("status").textContent = "Error: " + err.message;
+        }
+    }
+    start();
+
+    document.getElementById("sendBtn").addEventListener("click", async () => {
+        const text = document.getElementById("msgInput").value.trim();
+        if (!text) return;
+
+        try {
+            const keyBytes = crypto.getRandomValues(new Uint8Array(32));
+            const ts = Date.now();
+            const data = `${username}|${ts}|${text}`;
+            const sigBytes = await computeHmac(keyBytes, data);
+
+            const wrapped = {};
+            for (const [connId, u] of Object.entries(recipients)) {
+                if (connId === connection.connectionId) continue;
+                const enc = await rsaEncryptForRecipient(u.publicKeyJwk, keyBytes);
+                wrapped[connId] = b64(enc);
+            }
+
+            await connection.invoke("SendMessage", {
+                sender: username,
+                text,
+                ts,
+                sigB64: b64(sigBytes),
+                wrappedKeys: wrapped
+            });
+
+            document.getElementById("msgInput").value = "";
+        } catch (err) {
+            console.error("❌ Error sending message:", err);
+        }
+    });
+
+    // Відправка по Enter
+    document.getElementById("msgInput").addEventListener("keypress", (e) => {
+        if (e.key === "Enter" && !document.getElementById("sendBtn").disabled) {
+            document.getElementById("sendBtn").click();
+        }
+    });
+</script>

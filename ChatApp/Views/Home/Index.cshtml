@@ -1,0 +1,12 @@
+﻿@{
+    ViewData["Title"] = "Home Page";
+}
+
+<div class="text-center">
+    <h2>Welcome to ChatApp</h2>
+    <p>To continue, please login or register.</p>
+    <div>
+        <a href="@Url.Action("Login", "Account")" class="btn btn-primary">Login</a>
+        <a href="@Url.Action("Register", "Account")" class="btn btn-secondary">Register</a>
+    </div>
+</div>
