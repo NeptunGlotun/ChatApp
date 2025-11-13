@@ -11,6 +11,10 @@ namespace ChatApp.Hubs
         public async Task Announce(string username, object publicKeyJwk)
         {
             var connId = Context.ConnectionId;
+
+            // Якщо користувач вже існує, це оновлення ключа
+            bool isUpdate = _users.ContainsKey(connId);
+
             _users[connId] = new UserInfo
             {
                 ConnectionId = connId,
@@ -18,23 +22,42 @@ namespace ChatApp.Hubs
                 PublicKeyJwk = publicKeyJwk
             };
 
-            // Надіслати список всім
-            await Clients.All.SendAsync("UsersSnapshot", _users.Values.ToList());
+            if (isUpdate)
+            {
+                // Повідомити всіх про оновлення ключа
+                await Clients.Others.SendAsync("UserKeyUpdated", _users[connId]);
+            }
+            else
+            {
+                // Відправити повний список усім (включаючи нового користувача)
+                await Clients.All.SendAsync("UsersSnapshot", _users.Values.ToList());
 
-            // Сповістити про нового користувача
-            await Clients.Others.SendAsync("UserJoined", _users[connId]);
+                // Повідомити інших про нового користувача
+                await Clients.Others.SendAsync("UserJoined", _users[connId]);
+            }
         }
 
         public async Task SendMessage(MessagePayload payload)
         {
+            // Розсилаємо повідомлення всім
             await Clients.All.SendAsync("ReceiveMessage", payload);
         }
 
         public override async Task OnDisconnectedAsync(Exception? exception)
         {
             var connId = Context.ConnectionId;
-            _users.Remove(connId);
-            await Clients.Others.SendAsync("UserLeft", connId);
+
+            if (_users.ContainsKey(connId))
+            {
+                _users.Remove(connId);
+
+                // Повідомити всіх про від'єднання
+                await Clients.Others.SendAsync("UserLeft", connId);
+
+                // Відправити оновлений список
+                await Clients.All.SendAsync("UsersSnapshot", _users.Values.ToList());
+            }
+
             await base.OnDisconnectedAsync(exception);
         }
     }
@@ -51,7 +74,9 @@ namespace ChatApp.Hubs
         public string Sender { get; set; }
         public string Text { get; set; }
         public long Ts { get; set; }
-        public string SigB64 { get; set; }
-        public Dictionary<string, string> WrappedKeys { get; set; }
+
+        // Індивідуальні підписи для кожного одержувача
+        // Key: connectionId одержувача, Value: HMAC підпис у Base64
+        public Dictionary<string, string> Signatures { get; set; }
     }
 }

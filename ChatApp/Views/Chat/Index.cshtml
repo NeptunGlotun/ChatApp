@@ -9,7 +9,7 @@
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" />
 
 <div class="container py-4">
-    <h3>Secure Chat</h3>
+    <h3>Secure Chat (Diffie-Hellman)</h3>
     <div id="status" class="mb-2 text-muted small">Generating keys…</div>
 
     <div id="chat" class="border rounded p-3 mb-3" style="height: 350px; overflow:auto;"></div>
@@ -27,41 +27,68 @@
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
 
-    // RSA-OAEP for wrapping HMAC keys per recipient
-    let rsaKeyPair;
+    // ECDH (Diffie-Hellman) для обміну ключами
+    let ecdhKeyPair;
     let publicKeyJwk;
-    let recipients = {};
+    let recipients = {}; // {connectionId: {username, publicKeyJwk}}
+    let sharedSecrets = {}; // {connectionId: derivedKeyBytes}
 
-    async function genRsa() {
-        rsaKeyPair = await crypto.subtle.generateKey(
-            { name: "RSA-OAEP", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
-            true, ["encrypt", "decrypt"]
+    // Генерація ECDH ключової пари
+    async function genECDH() {
+        ecdhKeyPair = await crypto.subtle.generateKey(
+            { name: "ECDH", namedCurve: "P-256" },
+            true,
+            ["deriveKey", "deriveBits"]
         );
-        publicKeyJwk = await crypto.subtle.exportKey("jwk", rsaKeyPair.publicKey);
+        publicKeyJwk = await crypto.subtle.exportKey("jwk", ecdhKeyPair.publicKey);
+        console.log("🔑 Generated new ECDH key pair");
     }
 
-    async function importRsaPublic(jwk) {
-        return await crypto.subtle.importKey("jwk", jwk, { name: "RSA-OAEP", hash: "SHA-256" }, true, ["encrypt"]);
+    // Імпорт публічного ECDH ключа
+    async function importECDHPublic(jwk) {
+        return await crypto.subtle.importKey(
+            "jwk",
+            jwk,
+            { name: "ECDH", namedCurve: "P-256" },
+            true,
+            []
+        );
     }
 
-    async function rsaEncryptForRecipient(jwk, bytes) {
-        const pub = await importRsaPublic(jwk);
-        return new Uint8Array(await crypto.subtle.encrypt({ name: "RSA-OAEP" }, pub, bytes));
-    }
-
-    async function rsaDecrypt(bytes) {
-        return new Uint8Array(await crypto.subtle.decrypt({ name: "RSA-OAEP" }, rsaKeyPair.privateKey, bytes));
+    // Отримання спільного секрету через ECDH
+    async function deriveSharedSecret(theirPublicKeyJwk) {
+        const theirPublicKey = await importECDHPublic(theirPublicKeyJwk);
+        
+        // Генерація спільного секрету (256 біт)
+        const sharedBits = await crypto.subtle.deriveBits(
+            { name: "ECDH", public: theirPublicKey },
+            ecdhKeyPair.privateKey,
+            256
+        );
+        
+        return new Uint8Array(sharedBits);
     }
 
     // HMAC
     async function hmacKeyFromBytes(bytes) {
-        return await crypto.subtle.importKey("raw", bytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+        return await crypto.subtle.importKey(
+            "raw",
+            bytes,
+            { name: "HMAC", hash: "SHA-256" },
+            false,
+            ["sign", "verify"]
+        );
     }
 
     async function computeHmac(keyBytes, dataStr) {
         const key = await hmacKeyFromBytes(keyBytes);
         const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(dataStr));
         return new Uint8Array(sig);
+    }
+
+    async function verifyHmac(keyBytes, dataStr, signature) {
+        const key = await hmacKeyFromBytes(keyBytes);
+        return await crypto.subtle.verify("HMAC", key, signature, encoder.encode(dataStr));
     }
 
     function b64(bytes) { return btoa(String.fromCharCode(...bytes)); }
@@ -73,23 +100,132 @@
         .withAutomaticReconnect()
         .build();
 
-    connection.on("UsersSnapshot", list => {
+    // Коли отримуємо список користувачів (при підключенні або зміні)
+    connection.on("UsersSnapshot", async list => {
+        console.log("📋 Users snapshot received:", list.length);
+        
+        // Регенеруємо ключі при зміні складу учасників
+        await genECDH();
+        
+        // Очищаємо старі секрети
         recipients = {};
-        for (const u of list) recipients[u.connectionId] = u;
-        document.getElementById("status").textContent = `Online: ${list.length}`;
+        sharedSecrets = {};
+        
+        // Зберігаємо нових користувачів
+        for (const u of list) {
+            if (u.connectionId !== connection.connectionId) {
+                recipients[u.connectionId] = u;
+            }
+        }
+        
+        // Повідомляємо всіх про наш новий публічний ключ
+        await connection.invoke("Announce", username, publicKeyJwk);
+        
+        // Генеруємо спільні секрети з усіма
+        for (const [connId, u] of Object.entries(recipients)) {
+            try {
+                sharedSecrets[connId] = await deriveSharedSecret(u.publicKeyJwk);
+                console.log(`🔐 Shared secret derived with ${u.username} (${connId})`);
+            } catch (e) {
+                console.error(`Failed to derive secret with ${u.username}:`, e);
+            }
+        }
+        
+        document.getElementById("status").textContent = `Online: ${list.length} (Keys refreshed)`;
     });
 
-    connection.on("UserJoined", u => {
+    // Коли новий користувач приєднується
+    connection.on("UserJoined", async u => {
+        console.log("👤 User joined:", u.username);
+        
+        // Регенеруємо ключі для всіх
+        await genECDH();
+        sharedSecrets = {};
+        
+        // Повідомляємо про новий ключ
+        await connection.invoke("Announce", username, publicKeyJwk);
+        
+        // Оновлюємо список
         recipients[u.connectionId] = u;
-        document.getElementById("status").textContent = `Online: ${Object.keys(recipients).length}`;
+        
+        // Генеруємо спільні секрети з усіма
+        for (const [connId, user] of Object.entries(recipients)) {
+            try {
+                sharedSecrets[connId] = await deriveSharedSecret(user.publicKeyJwk);
+                console.log(`🔐 Shared secret derived with ${user.username} (${connId})`);
+            } catch (e) {
+                console.error(`Failed to derive secret with ${user.username}:`, e);
+            }
+        }
+        
+        document.getElementById("status").textContent = `Online: ${Object.keys(recipients).length + 1} (Keys refreshed)`;
+        
+        // Повідомлення в чат
+        const line = document.createElement("div");
+        line.className = "text-muted small mb-2";
+        line.textContent = `🔄 ${u.username} joined. Keys regenerated for all users.`;
+        document.getElementById("chat").appendChild(line);
+        document.getElementById("chat").scrollTop = 1e9;
     });
 
-    connection.on("UserLeft", id => {
+    // Коли користувач від'єднується
+    connection.on("UserLeft", async id => {
+        const leftUser = recipients[id];
+        console.log("👋 User left:", leftUser?.username);
+        
         delete recipients[id];
-        document.getElementById("status").textContent = `Online: ${Object.keys(recipients).length}`;
+        delete sharedSecrets[id];
+        
+        // Регенеруємо ключі
+        await genECDH();
+        sharedSecrets = {};
+        
+        // Повідомляємо про новий ключ
+        await connection.invoke("Announce", username, publicKeyJwk);
+        
+        // Генеруємо спільні секрети з тими, хто залишився
+        for (const [connId, user] of Object.entries(recipients)) {
+            try {
+                sharedSecrets[connId] = await deriveSharedSecret(user.publicKeyJwk);
+                console.log(`🔐 Shared secret derived with ${user.username} (${connId})`);
+            } catch (e) {
+                console.error(`Failed to derive secret with ${user.username}:`, e);
+            }
+        }
+        
+        document.getElementById("status").textContent = `Online: ${Object.keys(recipients).length + 1} (Keys refreshed)`;
+        
+        // Повідомлення в чат
+        if (leftUser) {
+            const line = document.createElement("div");
+            line.className = "text-muted small mb-2";
+            line.textContent = `🔄 ${leftUser.username} left. Keys regenerated for remaining users.`;
+            document.getElementById("chat").appendChild(line);
+            document.getElementById("chat").scrollTop = 1e9;
+        }
     });
 
+    // Оновлення публічного ключа користувача (після регенерації)
+    connection.on("UserKeyUpdated", async u => {
+        console.log("🔑 User key updated:", u.username, u.connectionId);
+        
+        if (u.connectionId !== connection.connectionId) {
+            recipients[u.connectionId] = u;
+            
+            // Перегенеруємо спільний секрет з цим користувачем
+            try {
+                sharedSecrets[u.connectionId] = await deriveSharedSecret(u.publicKeyJwk);
+                console.log(`🔐 Shared secret updated with ${u.username} (${u.connectionId})`);
+            } catch (e) {
+                console.error(`Failed to update secret with ${u.username}:`, e);
+            }
+        }
+    });
+
+    // Отримання повідомлення
     connection.on("ReceiveMessage", async payload => {
+        console.log("📨 Message received:", payload);
+        
         const line = document.createElement("div");
         const meta = `${payload.sender} @@ ${new Date(payload.ts).toLocaleTimeString()}`;
 
@@ -97,30 +233,41 @@
         let isOwnMessage = false;
 
         if (payload.sender === username) {
-            // Це наше власне повідомлення - вважаємо його валідним
             isOwnMessage = true;
             verified = true;
         } else {
-            // Це повідомлення від іншого користувача - перевіряємо HMAC
-            try {
-                const myId = connection.connectionId;
-                if (payload.wrappedKeys && payload.wrappedKeys[myId]) {
-                    const wrapped = fromB64(payload.wrappedKeys[myId]);
-                    const keyBytes = await rsaDecrypt(wrapped);
-                    const data = `${payload.sender}|${payload.ts}|${payload.text}`;
-                    const sig = fromB64(payload.sigB64);
-                    const key = await hmacKeyFromBytes(keyBytes);
-                    verified = await crypto.subtle.verify("HMAC", key, sig, encoder.encode(data));
+            // ВИПРАВЛЕНА ЛОГІКА: використовуємо індивідуальний підпис для нашого connectionId
+            const myConnId = connection.connectionId;
+            
+            if (payload.signatures && payload.signatures[myConnId]) {
+                // Знаходимо відправника
+                const senderConnId = Object.keys(recipients).find(
+                    id => recipients[id].username === payload.sender
+                );
+                
+                console.log(`🔍 Verifying message from ${payload.sender} (${senderConnId})`);
+                console.log(`   My connectionId: ${myConnId}`);
+                console.log(`   Shared secret exists: ${!!sharedSecrets[senderConnId]}`);
+                
+                if (senderConnId && sharedSecrets[senderConnId]) {
+                    try {
+                        const sharedSecret = sharedSecrets[senderConnId];
+                        const data = `${payload.sender}|${payload.ts}|${payload.text}`;
+                        const sig = fromB64(payload.signatures[myConnId]);
+                        verified = await verifyHmac(sharedSecret, data, sig);
+                        console.log(`   ✅ Verification result: ${verified}`);
+                    } catch (e) {
+                        console.error("   ❌ Verification error:", e);
+                        verified = false;
+                    }
+                } else {
+                    console.warn(`   ⚠️ No shared secret found for sender: ${payload.sender}`);
                 }
-            } catch (e) {
-                console.error("Verification error:", e);
-                verified = false;
+            } else {
+                console.warn(`   ⚠️ No signature found for my connectionId: ${myConnId}`);
             }
         }
 
-        // ВИПРАВЛЕНА ЛОГІКА:
-        // ✅ - якщо це наше повідомлення АБО якщо чуже повідомлення успішно верифіковане
-        // ❌ - якщо це чуже повідомлення і воно НЕ верифіковане
         const mark = (isOwnMessage || verified) ? "✅" : "❌";
         const color = (isOwnMessage || verified) ? "text-success" : "text-danger";
         
@@ -133,10 +280,11 @@
         document.getElementById("chat").scrollTop = 1e9;
     });
 
+    // Ініціалізація
     async function start() {
         try {
-            console.log("1. Generating RSA keys...");
-            await genRsa();
+            console.log("1. Generating ECDH keys...");
+            await genECDH();
             
             console.log("2. Starting SignalR connection...");
             await connection.start();
@@ -155,31 +303,33 @@
     }
     start();
 
+    // Відправка повідомлення
     document.getElementById("sendBtn").addEventListener("click", async () => {
         const text = document.getElementById("msgInput").value.trim();
         if (!text) return;
 
         try {
-            const keyBytes = crypto.getRandomValues(new Uint8Array(32));
             const ts = Date.now();
             const data = `${username}|${ts}|${text}`;
-            const sigBytes = await computeHmac(keyBytes, data);
-
-            const wrapped = {};
-            for (const [connId, u] of Object.entries(recipients)) {
-                if (connId === connection.connectionId) continue;
-                const enc = await rsaEncryptForRecipient(u.publicKeyJwk, keyBytes);
-                wrapped[connId] = b64(enc);
+            
+            console.log(`📤 Sending message to ${Object.keys(sharedSecrets).length} recipients`);
+            
+            // Створюємо HMAC підписи для кожного одержувача з їх спільним секретом
+            const signatures = {};
+            for (const [connId, secret] of Object.entries(sharedSecrets)) {
+                const sigBytes = await computeHmac(secret, data);
+                signatures[connId] = b64(sigBytes);
+                console.log(`   🔐 Signature created for ${recipients[connId]?.username} (${connId})`);
             }
 
             await connection.invoke("SendMessage", {
                 sender: username,
                 text,
                 ts,
-                sigB64: b64(sigBytes),
-                wrappedKeys: wrapped
+                signatures: signatures
             });
 
+            console.log("✅ Message sent");
             document.getElementById("msgInput").value = "";
         } catch (err) {
             console.error("❌ Error sending message:", err);
